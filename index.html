@@ -1,0 +1,582 @@
+<!DOCTYPE html>\n<html lang='en'>\n<head>\n    <meta charset='UTF-8'>\n    <meta name='viewport' content='width=device-width, initial-scale=1.0'>\n    <title>Procedural Voronoi Texture Generator</title>\n    <link rel='manifest' href='./manifest.json'>\n    <meta name='theme-color' content='#141414'>\n    <link rel='apple-touch-icon' href='./icon.svg'>\n    <script>\n      if ('serviceWorker' in navigator) {\n        window.addEventListener('load', () => {\n          navigator.serviceWorker.register('./sw.js').catch(e => console.log(e));\n        });\n      }\n    </script>\n    <script src='https://cdn.tailwindcss.com'></script>\n    <script src='https://unpkg.com/react@18/umd/react.production.min.js' crossorigin></script>\n    <script src='https://unpkg.com/react-dom@18/umd/react-dom.production.min.js' crossorigin></script>\n    <script src='https://unpkg.com/@babel/standalone/babel.min.js'></script>\n    <script src='https://unpkg.com/lucide@latest'></script>\n    <style>\n        .checkerboard {\n            background-color: #0a0a0a;\n            background-image: linear-gradient(45deg, #141414 25%, transparent 25%, transparent 75%, #141414 75%, #141414), \n                              linear-gradient(45deg, #141414 25%, transparent 25%, transparent 75%, #141414 75%, #141414);\n            background-size: 20px 20px;\n            background-position: 0 0, 10px 10px;\n        }\n        #root { height: 100vh; width: 100vw; overflow: hidden; }\n        ::-webkit-scrollbar { width: 8px; }\n        ::-webkit-scrollbar-track { background: #1f2937; }\n        ::-webkit-scrollbar-thumb { background: #4b5563; border-radius: 4px; }\n        ::-webkit-scrollbar-thumb:hover { background: #6b7280; }\n        input[type='number']::-webkit-inner-spin-button, \n        input[type='number']::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }\n        input[type='number'] { -moz-appearance: textfield; }\n    </style>\n</head>\n<body class='bg-gray-900 text-white selection:bg-indigo-500/30'>\n    <div id='root'></div>\n    <script type='text/babel'>\nconst { useState, useEffect, useRef } = React;
+const { Download, RefreshCw, Settings2, Image : ImageIcon } = lucide;
+
+export default function App() {
+  const canvasRef = useRef(null);
+  const displayCanvasRef = useRef(null);
+  
+  // Generator Settings State
+  const [resolution, setResolution] = useState(1024);
+  const [gridSize, setGridSize] = useState(12);
+  const [jitter, setJitter] = useState(0.8);
+  const [dotRadius, setDotRadius] = useState(4);
+  const [lineWidth, setLineWidth] = useState(1.5);
+  const [invert, setInvert] = useState(false);
+  const [seed, setSeed] = useState(1); // To trigger re-renders with same settings
+
+  // Masking & Fading State
+  const [noiseScale, setNoiseScale] = useState(4); // Determines size of noise patches
+  const [noiseThreshold, setNoiseThreshold] = useState(0.4); // General cutoff line
+  const [fadeWidth, setFadeWidth] = useState(0.3); // 0 = Hard remove (binary), >0 = smooth fade range
+  const [randomLineCutoff, setRandomLineCutoff] = useState(0); // 0 = keep all, >0 chance to remove
+  const [noiseType, setNoiseType] = useState('value'); // value, fbm, checker, white
+  
+  // UI State
+  const [activeTab, setActiveTab] = useState('layout'); // layout, style, mask
+  const [fadePoints, setFadePoints] = useState(true);
+  const [softPoints, setSoftPoints] = useState(false);
+  const [showTiling, setShowTiling] = useState(false);
+  const [previewZoom, setPreviewZoom] = useState(60); // vh based zoom
+
+  // Draw the seamless texture
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const ctx = canvas.getContext('2d');
+    const width = resolution;
+    const height = resolution;
+
+    // Colors based on invert toggle
+    const bgColor = invert ? '#FFFFFF' : '#000000';
+    const fgColor = invert ? '#000000' : '#FFFFFF';
+
+    // Fill Background
+    ctx.fillStyle = bgColor;
+    ctx.fillRect(0, 0, width, height);
+
+    // Seeded pseudo-random generator for consistent noise masking
+    let currentSeed = seed;
+    const random = () => {
+      let x = Math.sin(currentSeed++) * 10000;
+      return x - Math.floor(x);
+    };
+
+    // Fast Hash for Seamless Value Noise
+    const hash = (x, y, s) => {
+      let n = Math.sin(x * 12.9898 + y * 78.233 + s) * 43758.5453123;
+      return n - Math.floor(n);
+    };
+
+    // Custom Seamless Value Noise Generator (outputs smooth patches roughly 0.0 to 1.0)
+    const seamlessValueNoise = (px, py, s, scale) => {
+      let x = px * scale;
+      let y = py * scale;
+      let ix = Math.floor(x);
+      let iy = Math.floor(y);
+      let fx = x - ix;
+      let fy = y - iy;
+
+      // Wrap coordinates for perfect edge tiling
+      const wrap = (n) => ((n % scale) + scale) % scale;
+      let ix0 = wrap(ix), ix1 = wrap(ix + 1);
+      let iy0 = wrap(iy), iy1 = wrap(iy + 1);
+
+      let a = hash(ix0, iy0, s);
+      let b = hash(ix1, iy0, s);
+      let c = hash(ix0, iy1, s);
+      let d = hash(ix1, iy1, s);
+
+      // Smoothstep interpolation for soft organic patches
+      const smoothstep = t => t * t * (3 - 2 * t);
+      let sx = smoothstep(fx);
+      let sy = smoothstep(fy);
+
+      return a + sx * (b - a) + sy * (c - a) + sx * sy * (a - b - c + d);
+    };
+
+    // Fractal Brownian Motion for cloudy/detailed noise
+    const fbm = (px, py, s, scale, octaves = 4) => {
+      let total = 0;
+      let frequency = 1;
+      let amplitude = 1;
+      let maxValue = 0;
+      for(let i = 0; i < octaves; i++) {
+        total += seamlessValueNoise(px, py, s + i, Math.max(1, Math.floor(scale * frequency))) * amplitude;
+        maxValue += amplitude;
+        amplitude *= 0.5;
+        frequency *= 2;
+      }
+      return total / maxValue;
+    };
+
+    // 1. Generate Points on a Grid (Worley style)
+    let pts = [];
+    for (let x = 0; x < gridSize; x++) {
+      for (let y = 0; y < gridSize; y++) {
+        // Allow high chaos by securely wrapping the coordinates
+        let rawX = (x + 0.5 + (random() - 0.5) * jitter) / gridSize;
+        let rawY = (y + 0.5 + (random() - 0.5) * jitter) / gridSize;
+        
+        pts.push({
+          gridX: x,
+          gridY: y,
+          // Wrap strictly to 0-1 so rendering doesn't clip when chaos is pushed past 1.0
+          x: ((rawX % 1) + 1) % 1,
+          y: ((rawY % 1) + 1) % 1,
+        });
+      }
+    }
+
+    // Apply noise to each point after their exact positions are established
+    for (let p of pts) {
+      if (noiseType === 'value') {
+        p.noiseVal = seamlessValueNoise(p.x, p.y, seed, noiseScale);
+      } else if (noiseType === 'fbm') {
+        p.noiseVal = fbm(p.x, p.y, seed, noiseScale, 4);
+      } else if (noiseType === 'checker') {
+        // Sine based geometric pattern
+        p.noiseVal = (Math.sin(p.x * Math.PI * 2 * noiseScale) * Math.sin(p.y * Math.PI * 2 * noiseScale) + 1) / 2;
+      } else if (noiseType === 'white') {
+        // Pure static noise
+        p.noiseVal = hash(p.x * 100, p.y * 100, seed);
+      }
+    }
+
+    // Helper to get point from grid with wrapping
+    const getPt = (gx, gy) => {
+      const wrappedX = ((gx % gridSize) + gridSize) % gridSize;
+      const wrappedY = ((gy % gridSize) + gridSize) % gridSize;
+      return pts.find(p => p.gridX === wrappedX && p.gridY === wrappedY);
+    };
+
+    // 2. Generate Connecting Lines (Network)
+    let lines = [];
+    for (let p of pts) {
+      // Connect to neighbors to form a mesh
+      const neighbors = [
+        getPt(p.gridX + 1, p.gridY),
+        getPt(p.gridX, p.gridY + 1),
+        getPt(p.gridX + 1, p.gridY + 1),
+        getPt(p.gridX - 1, p.gridY + 1),
+      ];
+
+      for (let n of neighbors) {
+        if (n) {
+          // Apply random structural cutoff alongside fading
+          if (random() >= randomLineCutoff) {
+            lines.push({ p1: p, p2: n });
+          }
+        }
+      }
+    }
+
+    // 3. Draw Seamlessly (3x3 grid approach)
+    // By drawing the pattern 9 times offset by -1, 0, and 1, we guarantee perfect edge tiling
+    ctx.lineCap = 'round';
+    
+    for (let ox = -1; ox <= 1; ox++) {
+      for (let oy = -1; oy <= 1; oy++) {
+        ctx.save();
+        ctx.translate(ox * width, oy * height);
+
+        // Draw Lines
+        ctx.lineWidth = lineWidth;
+        const rgb = invert ? '0,0,0' : '255,255,255';
+        
+        // Helper to map noise value to opacity (Handles both hard-remove and soft-fade)
+        const getAlpha = (val) => {
+          if (val >= noiseThreshold) return 1; // Fully visible
+          
+          if (fadeWidth === 0) return 0; // Hard cutoff: lines are completely removed (Binary mask)
+          
+          let lowerBound = Math.max(0, noiseThreshold - fadeWidth);
+          if (val <= lowerBound) return 0; // Completely hidden past the fade range
+          
+          // Smooth linear fade
+          return (val - lowerBound) / fadeWidth;
+        };
+
+        for (let l of lines) {
+          let dx = l.p2.x - l.p1.x;
+          let dy = l.p2.y - l.p1.y;
+
+          // Wrap the distance calculation so lines cross the boundaries correctly
+          if (dx > 0.5) dx -= 1; else if (dx < -0.5) dx += 1;
+          if (dy > 0.5) dy -= 1; else if (dy < -0.5) dy += 1;
+
+          let startX = l.p1.x * width;
+          let startY = l.p1.y * height;
+          let endX = (l.p1.x + dx) * width;
+          let endY = (l.p1.y + dy) * height;
+
+          let alpha1 = getAlpha(l.p1.noiseVal);
+          let alpha2 = getAlpha(l.p2.noiseVal);
+
+          // Skip completely invisible lines for performance
+          if (alpha1 === 0 && alpha2 === 0) continue;
+
+          // Use linear gradient for smooth fading along the line
+          let grad = ctx.createLinearGradient(startX, startY, endX, endY);
+          grad.addColorStop(0, `rgba(${rgb}, ${alpha1})`);
+          grad.addColorStop(1, `rgba(${rgb}, ${alpha2})`);
+
+          ctx.strokeStyle = grad;
+          ctx.beginPath();
+          ctx.moveTo(startX, startY);
+          ctx.lineTo(endX, endY);
+          ctx.stroke();
+        }
+
+        // Draw Dots with matching noise opacity (and style)
+        for (let p of pts) {
+          let alpha = fadePoints ? getAlpha(p.noiseVal) : 1;
+          if (alpha === 0) continue;
+          
+          ctx.beginPath();
+          if (softPoints) {
+            let grad = ctx.createRadialGradient(p.x * width, p.y * height, 0, p.x * width, p.y * height, dotRadius);
+            grad.addColorStop(0, `rgba(${rgb}, ${alpha})`);
+            grad.addColorStop(1, `rgba(${rgb}, 0)`);
+            ctx.fillStyle = grad;
+          } else {
+            ctx.fillStyle = `rgba(${rgb}, ${alpha})`;
+          }
+          ctx.arc(p.x * width, p.y * height, dotRadius, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        ctx.restore();
+      }
+    }
+
+    // Render out to Display Canvas for UI Preview
+    const displayCanvas = displayCanvasRef.current;
+    if (displayCanvas) {
+      const dCtx = displayCanvas.getContext('2d');
+      dCtx.clearRect(0, 0, displayCanvas.width, displayCanvas.height);
+      
+      if (showTiling) {
+        const w = displayCanvas.width / 3;
+        const h = displayCanvas.height / 3;
+        for (let tx = 0; tx < 3; tx++) {
+          for (let ty = 0; ty < 3; ty++) {
+            dCtx.drawImage(canvas, tx * w, ty * h, w, h);
+          }
+        }
+      } else {
+        dCtx.drawImage(canvas, 0, 0, displayCanvas.width, displayCanvas.height);
+      }
+    }
+  }, [resolution, gridSize, jitter, dotRadius, lineWidth, noiseScale, noiseThreshold, fadeWidth, invert, seed, randomLineCutoff, fadePoints, softPoints, showTiling, noiseType]);
+
+  // Handle Download
+  const handleDownload = () => {
+    const canvas = canvasRef.current;
+    const link = document.createElement('a');
+    link.download = `seamless-network-${resolution}x${resolution}.png`;
+    link.href = canvas.toDataURL('image/png');
+    link.click();
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-900 text-slate-200 font-sans p-6 flex flex-col md:flex-row gap-8">
+      
+      {/* Sidebar Controls */}
+      <div className="w-full md:w-80 bg-slate-800 rounded-xl p-6 shadow-xl border border-slate-700 flex flex-col gap-5">
+        <div className="flex items-center gap-2 border-b border-slate-700 pb-3">
+          <Settings2 className="text-blue-400" />
+          <h2 className="text-xl font-bold text-white">Generator Settings</h2>
+        </div>
+
+        {/* Custom Tab Navigation */}
+        <div className="flex bg-slate-900 rounded-lg p-1 gap-1 shrink-0">
+          <button 
+            onClick={() => setActiveTab('layout')}
+            className={`flex-1 text-xs font-semibold py-2 rounded-md transition-colors ${activeTab === 'layout' ? 'bg-slate-700 text-white shadow-sm' : 'text-slate-400 hover:text-slate-200'}`}
+          >
+            Layout
+          </button>
+          <button 
+            onClick={() => setActiveTab('style')}
+            className={`flex-1 text-xs font-semibold py-2 rounded-md transition-colors ${activeTab === 'style' ? 'bg-slate-700 text-white shadow-sm' : 'text-slate-400 hover:text-slate-200'}`}
+          >
+            Elements
+          </button>
+          <button 
+            onClick={() => setActiveTab('mask')}
+            className={`flex-1 text-xs font-semibold py-2 rounded-md transition-colors ${activeTab === 'mask' ? 'bg-slate-700 text-white shadow-sm' : 'text-slate-400 hover:text-slate-200'}`}
+          >
+            Masking
+          </button>
+        </div>
+
+        <div className="flex flex-col gap-5 overflow-y-auto pr-1">
+          
+          {/* TAB: LAYOUT */}
+          {activeTab === 'layout' && (
+            <>
+              {/* Resolution */}
+              <div>
+                <label className="text-sm text-slate-400 mb-1 flex justify-between">
+                  <span>Resolution</span>
+                  <span className="text-slate-300">{resolution}px</span>
+                </label>
+                <select 
+                  value={resolution} 
+                  onChange={(e) => setResolution(Number(e.target.value))}
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white outline-none focus:border-blue-500"
+                >
+                  <option value={512}>512 x 512</option>
+                  <option value={1024}>1024 x 1024</option>
+                  <option value={2048}>2048 x 2048</option>
+                </select>
+              </div>
+
+              {/* Grid Size */}
+              <div>
+                <label className="text-sm text-slate-400 mb-1 flex justify-between">
+                  <span>Cell Density (Scale)</span>
+                  <span className="text-slate-300">{gridSize}</span>
+                </label>
+                <input 
+                  type="range" min="4" max="32" step="1" 
+                  value={gridSize} onChange={(e) => setGridSize(Number(e.target.value))}
+                  className="w-full accent-blue-500"
+                />
+              </div>
+
+              {/* Jitter */}
+              <div>
+                <label className="text-sm text-slate-400 mb-1 flex justify-between">
+                  <span>Chaos (Unclamped Jitter)</span>
+                  <span className="text-slate-300">{jitter.toFixed(2)}</span>
+                </label>
+                <input 
+                  type="range" min="0" max="4" step="0.05" 
+                  value={jitter} onChange={(e) => setJitter(Number(e.target.value))}
+                  className="w-full accent-blue-500"
+                />
+                <p className="text-xs text-slate-500 mt-1">Pushing past 1.0 breaks the grid entirely to create dramatic webs.</p>
+              </div>
+            </>
+          )}
+
+          {/* TAB: ELEMENTS */}
+          {activeTab === 'style' && (
+            <>
+              {/* Dot Radius */}
+              <div>
+                <label className="text-sm text-slate-400 mb-1 flex justify-between">
+                  <span>Dot Radius</span>
+                  <span className="text-slate-300">{dotRadius}px</span>
+                </label>
+                <input 
+                  type="range" min="0" max="20" step="0.5" 
+                  value={dotRadius} onChange={(e) => setDotRadius(Number(e.target.value))}
+                  className="w-full accent-blue-500"
+                />
+              </div>
+
+              {/* Line Width */}
+              <div>
+                <label className="text-sm text-slate-400 mb-1 flex justify-between">
+                  <span>Line Thickness</span>
+                  <span className="text-slate-300">{lineWidth}px</span>
+                </label>
+                <input 
+                  type="range" min="0" max="10" step="0.1" 
+                  value={lineWidth} onChange={(e) => setLineWidth(Number(e.target.value))}
+                  className="w-full accent-blue-500"
+                />
+              </div>
+
+              {/* Soft Points */}
+              <div className="flex items-center justify-between mt-2 bg-slate-900/50 p-3 rounded-lg border border-slate-700/50">
+                <div className="flex flex-col">
+                  <label className="text-sm text-slate-300">Soft Points (Gradient)</label>
+                  <span className="text-xs text-slate-500">Makes dots circular gradients.</span>
+                </div>
+                <button 
+                  onClick={() => setSoftPoints(!softPoints)}
+                  className={`w-12 h-6 rounded-full relative transition-colors shrink-0 ${softPoints ? 'bg-blue-500' : 'bg-slate-600'}`}
+                >
+                  <div className={`w-4 h-4 bg-white rounded-full absolute top-1 transition-all ${softPoints ? 'left-7' : 'left-1'}`} />
+                </button>
+              </div>
+
+              {/* Invert */}
+              <div className="flex items-center justify-between mt-2 bg-slate-900/50 p-3 rounded-lg border border-slate-700/50">
+                <label className="text-sm text-slate-300">Invert Colors (Mask Mode)</label>
+                <button 
+                  onClick={() => setInvert(!invert)}
+                  className={`w-12 h-6 rounded-full relative transition-colors ${invert ? 'bg-blue-500' : 'bg-slate-600'}`}
+                >
+                  <div className={`w-4 h-4 bg-white rounded-full absolute top-1 transition-all ${invert ? 'left-7' : 'left-1'}`} />
+                </button>
+              </div>
+            </>
+          )}
+
+          {/* TAB: MASKING / NOISE */}
+          {activeTab === 'mask' && (
+            <>
+              {/* Random Line Cutoff */}
+              <div>
+                <label className="text-sm text-slate-400 mb-1 flex justify-between">
+                  <span>Random Line Cutoff</span>
+                  <span className="text-slate-300">{Math.round(randomLineCutoff * 100)}%</span>
+                </label>
+                <input 
+                  type="range" min="0" max="0.95" step="0.05" 
+                  value={randomLineCutoff} onChange={(e) => setRandomLineCutoff(Number(e.target.value))}
+                  className="w-full accent-blue-500"
+                />
+                <p className="text-xs text-slate-500 mt-1">Randomly breaks structure regardless of noise.</p>
+              </div>
+
+              {/* Fade Points */}
+              <div className="flex items-center justify-between bg-slate-900/50 p-3 rounded-lg border border-slate-700/50 mb-2">
+                <div className="flex flex-col">
+                  <label className="text-sm text-slate-300">Fade Points with Mask</label>
+                  <span className="text-xs text-slate-500">If off, points stay fully visible.</span>
+                </div>
+                <button 
+                  onClick={() => setFadePoints(!fadePoints)}
+                  className={`w-12 h-6 rounded-full relative transition-colors shrink-0 ${fadePoints ? 'bg-blue-500' : 'bg-slate-600'}`}
+                >
+                  <div className={`w-4 h-4 bg-white rounded-full absolute top-1 transition-all ${fadePoints ? 'left-7' : 'left-1'}`} />
+                </button>
+              </div>
+
+              {/* Noise Type */}
+              <div>
+                <label className="text-sm text-slate-400 mb-1 flex justify-between">
+                  <span>Noise Algorithm</span>
+                </label>
+                <select 
+                  value={noiseType} 
+                  onChange={(e) => setNoiseType(e.target.value)}
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white outline-none focus:border-blue-500 mb-2"
+                >
+                  <option value="value">Smooth (Value Noise)</option>
+                  <option value="fbm">Cloudy (Fractal Noise)</option>
+                  <option value="checker">Geometric (Sine Checker)</option>
+                  <option value="white">Static (White Noise)</option>
+                </select>
+              </div>
+
+              {/* Noise Scale */}
+              <div>
+                <label className="text-sm text-slate-400 mb-1 flex justify-between">
+                  <span>Noise Patch Scale</span>
+                  <span className="text-slate-300">{noiseScale}</span>
+                </label>
+                <input 
+                  type="range" min="1" max="64" step="1" 
+                  value={noiseScale} onChange={(e) => setNoiseScale(Number(e.target.value))}
+                  className="w-full accent-blue-500"
+                />
+                <p className="text-xs text-slate-500 mt-1">Size of the masked patches.</p>
+              </div>
+
+              {/* Noise Threshold */}
+              <div>
+                <label className="text-sm text-slate-400 mb-1 flex justify-between">
+                  <span>Visibility Cutoff</span>
+                  <span className="text-slate-300">{Math.round(noiseThreshold * 100)}%</span>
+                </label>
+                <input 
+                  type="range" min="0" max="1" step="0.05" 
+                  value={noiseThreshold} onChange={(e) => setNoiseThreshold(Number(e.target.value))}
+                  className="w-full accent-blue-500"
+                />
+                <p className="text-xs text-slate-500 mt-1">Base threshold of what gets removed/faded.</p>
+              </div>
+
+              {/* Fade Smoothness (Width) */}
+              <div>
+                <label className="text-sm text-slate-400 mb-1 flex justify-between">
+                  <span>Fade Smoothness</span>
+                  <span className="text-slate-300">{fadeWidth === 0 ? 'Hard Cut' : Math.round(fadeWidth * 100) + '%'}</span>
+                </label>
+                <input 
+                  type="range" min="0" max="1" step="0.05" 
+                  value={fadeWidth} onChange={(e) => setFadeWidth(Number(e.target.value))}
+                  className="w-full accent-blue-500"
+                />
+                <p className="text-xs text-slate-500 mt-1">
+                  {fadeWidth === 0 
+                    ? "Lines are instantly removed (Binary Mask)." 
+                    : "Lines fade smoothly into the mask."}
+                </p>
+              </div>
+            </>
+          )}
+
+        </div>
+
+        <div className="mt-auto pt-6 flex flex-col gap-3 border-t border-slate-700">
+          <button 
+            onClick={() => setSeed(Date.now())}
+            className="w-full flex items-center justify-center gap-2 bg-slate-700 hover:bg-slate-600 text-white py-3 px-4 rounded-lg transition-colors font-medium"
+          >
+            <RefreshCw size={18} /> Generate New Pattern
+          </button>
+          
+          <button 
+            onClick={handleDownload}
+            className="w-full flex items-center justify-center gap-2 bg-blue-600 hover:bg-blue-500 text-white py-3 px-4 rounded-lg transition-colors font-medium shadow-lg shadow-blue-900/50"
+          >
+            <Download size={18} /> Download Texture
+          </button>
+        </div>
+      </div>
+
+      {/* Main Preview Area */}
+      <div className="flex-1 bg-slate-950 rounded-xl border border-slate-800 p-8 flex flex-col items-center justify-center relative overflow-hidden">
+        
+        {/* Background grid for visualization */}
+        <div className="absolute inset-0 opacity-20 pointer-events-none" 
+             style={{ backgroundImage: 'radial-gradient(#475569 1px, transparent 1px)', backgroundSize: '24px 24px' }}>
+        </div>
+
+        <div className="relative z-10 flex flex-col items-center w-full h-full max-w-full">
+          <div className="flex items-center justify-between w-full mb-4">
+            <div className="flex items-center gap-2 text-slate-400">
+              <ImageIcon size={18} />
+              <h3 className="font-medium">Seamless Preview</h3>
+            </div>
+            
+            <div className="flex items-center gap-4">
+              <div className="hidden md:flex items-center gap-2 bg-slate-900/50 px-3 py-1.5 rounded-lg border border-slate-700/50">
+                <span className="text-xs text-slate-400">Zoom:</span>
+                <input 
+                  type="range" min="20" max="150" 
+                  value={previewZoom} onChange={(e) => setPreviewZoom(Number(e.target.value))}
+                  className="w-20 accent-slate-400"
+                />
+              </div>
+              <button 
+                onClick={() => setShowTiling(!showTiling)}
+                className="text-xs bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 py-1.5 px-3 rounded-md transition-colors font-medium shadow-sm"
+              >
+                {showTiling ? "View 1x1 Tile" : "View 3x3 Tiling"}
+              </button>
+            </div>
+          </div>
+          
+          <div className="flex-1 w-full overflow-auto flex items-center justify-center pb-6">
+            <div className="relative rounded-lg shadow-2xl ring-1 ring-white/10 bg-black overflow-hidden flex-shrink-0 transition-all duration-200" 
+                 style={{ height: `${previewZoom}vh`, minHeight: '200px', aspectRatio: '1/1' }}>
+              <canvas 
+                ref={canvasRef} 
+                width={resolution} 
+                height={resolution} 
+                className="hidden"
+              />
+              <canvas 
+                ref={displayCanvasRef} 
+                width={resolution} 
+                height={resolution} 
+                className="w-full h-full object-contain"
+              />
+            </div>
+          </div>
+          <p className="text-slate-500 text-sm mt-4 text-center max-w-md shrink-0">
+            The generated image loops perfectly on all axes. Import it into Unreal Engine and use a <b>WorldAlignedTexture</b> node for face-independent scaling.
+          </p>
+        </div>
+      </div>
+
+    </div>
+  );
+}\n      const root = ReactDOM.createRoot(document.getElementById('root'));\n      root.render(<App />);\n    </script>\n</body>\n</html>

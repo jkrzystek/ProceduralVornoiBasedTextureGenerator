@@ -1,0 +1,17 @@
+{
+  "name": "Procedural Voronoi Texture Generator",
+  "short_name": "Voronoi Gen",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#0a0a0a",
+  "theme_color": "#141414",
+  "description": "Procedural Voronoi Based Texture Generator Web App",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
